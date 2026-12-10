@@ -357,12 +357,8 @@ export default function App() {
       setCurrentTrackOffset(0);
 
       if (cachedTracks?.length && !forceRefreshRequested && cachedTracks[0].releaseDate !== undefined) {
-        if (workspaceLoadSessionRef.current === loadSession) {
-          setLoadingTracks(false);
-        }
         updatePlaylistTracks(cachedTracks, cacheKey, loadSession);
         syncTrackCount(cachedTracks.length);
-        return;
       }
 
       setLoadingTracks(true);
@@ -374,12 +370,12 @@ export default function App() {
           let tracks: Track[] = [];
           if (selectedPlaylistId === "all_my") {
             const myPlaylists = playlists.filter(p => p.owner === "yours");
-            tracks = await getMultiPlaylistTracks(["liked", ...myPlaylists.map(p => p.id)], setWorkspaceLoadProgress, signal, (newTracks) => updatePlaylistTracks(newTracks, cacheKey, loadSession));
+            tracks = await getMultiPlaylistTracks(["liked", ...myPlaylists.map(p => p.id)], setWorkspaceLoadProgress, signal);
           } else if (selectedPlaylistId === "all_followed") {
             const followedPlaylists = playlists.filter(p => p.owner === "followed");
-            tracks = await getMultiPlaylistTracks(followedPlaylists.map(p => p.id), setWorkspaceLoadProgress, signal, (newTracks) => updatePlaylistTracks(newTracks, cacheKey, loadSession));
+            tracks = await getMultiPlaylistTracks(followedPlaylists.map(p => p.id), setWorkspaceLoadProgress, signal);
           } else if (selectedPlaylistId === "all_songs") {
-            tracks = await getMultiPlaylistTracks(["liked", ...playlists.map(p => p.id)], setWorkspaceLoadProgress, signal, (newTracks) => updatePlaylistTracks(newTracks, cacheKey, loadSession));
+            tracks = await getMultiPlaylistTracks(["liked", ...playlists.map(p => p.id)], setWorkspaceLoadProgress, signal);
           }
           if (workspaceLoadSessionRef.current !== loadSession) {
             return;
@@ -389,18 +385,16 @@ export default function App() {
           syncTrackCount(tracks.length);
           setHasMoreTracks(false);
         } else {
-          // View-based paged loading: load initial page (50 tracks) fast for instant UI rendering
-          setWorkspaceLoadProgress(30);
-          const page0 = await getPlaylistTracksPage(selectedPlaylistId, 0, 50, signal);
+          // Perform a single, clean, accurate load from Spotify
+          setWorkspaceLoadProgress(10);
+          const tracks = await getPlaylistTracks(selectedPlaylistId, setWorkspaceLoadProgress, signal);
           if (workspaceLoadSessionRef.current !== loadSession) {
             return;
           }
-
-          updatePlaylistTracks(page0.items, cacheKey, loadSession);
-          setCurrentTrackOffset(page0.items.length);
-          setHasMoreTracks(page0.hasMore);
-          syncTrackCount(page0.total > 0 ? page0.total : page0.items.length);
-          setWorkspaceLoadProgress(page0.hasMore ? 60 : 100);
+          setWorkspaceLoadProgress(100);
+          updatePlaylistTracks(tracks, cacheKey, loadSession);
+          syncTrackCount(tracks.length);
+          setHasMoreTracks(false);
         }
       } catch (err: any) {
         if (err.name === "AbortError") {

@@ -40,7 +40,10 @@ import { TextCarousel } from "../../components/ui/TextCarousel";
 import { ImageWithFallback } from "../../components/figma/ImageWithFallback";
 import { sameTrackOrder, getTrackOrderKey, applyTrackOrder } from "../../../utils/helpers";
 
-const LAZY_ROW_STEP = 100; // rows rendered per batch
+const LAZY_ROW_STEP = 50; // rows rendered per batch
+
+/** Identity for songs that are explicitly the same: exact title and full artist credit. */
+const getExactSongKey = (track: Track): string => `${track.title}\u0000${track.artist}`;
 
 type SortKey = keyof Track | null;
 type GroupBy = GroupByOption;
@@ -67,7 +70,13 @@ const compareTracks = (a: Track, b: Track, key: SortKey, dir: SortDir): number =
     cmp = String(va).localeCompare(String(vb), undefined, { sensitivity: "base", numeric: true });
   }
 
-  return dir === "asc" ? cmp : -cmp;
+  const primaryResult = dir === "asc" ? cmp : -cmp;
+  if (primaryResult !== 0) return primaryResult;
+
+  // Fallback secondary tie-breaker: deterministic comparison by title, then id
+  const titleCmp = (a.title || "").localeCompare(b.title || "", undefined, { sensitivity: "base", numeric: true });
+  if (titleCmp !== 0) return titleCmp;
+  return String(a.id).localeCompare(String(b.id));
 };
 
 const GROUP_SORT_OPTIONS_ALL = [
@@ -86,6 +95,7 @@ const GROUP_SORT_OPTIONS_ALL = [
   { id: "speechiness", label: "Speechiness" },
   { id: "liveness", label: "Liveness" },
   { id: "loudness", label: "Loudness" },
+  { id: "custom", label: "Custom Order" },
 ];
 
 /** Returns the sort-groups-by options that are meaningful for a given group-by field. */
@@ -94,7 +104,7 @@ const getGroupSortOptionsForField = (
   enableDeprecatedApis: boolean
 ): typeof GROUP_SORT_OPTIONS_ALL => {
   // Always include these base options
-  const base = ["name", "count", "duration", "dateAdded"];
+  const base = ["name", "count", "duration", "dateAdded", "custom"];
 
   // "Release Date" as a sort key is redundant when the groups ARE years
   if (field !== "releaseYear") base.push("releaseDate");
@@ -116,6 +126,8 @@ const compareGroups = (
   dir: SortDir,
   trackIndices?: Map<Track, number>
 ): number => {
+  let cmp = 0;
+
   if (sortKey === "custom" && trackIndices) {
     const getMinIndex = (tracks: Track[]) => {
       if (tracks.length === 0) return Infinity;
@@ -128,11 +140,8 @@ const compareGroups = (
     };
     const valA = getMinIndex(tracksA);
     const valB = getMinIndex(tracksB);
-    return dir === "asc" ? valA - valB : valB - valA;
-  }
-
-  if (sortKey === "name") {
-    let cmp = 0;
+    cmp = valA - valB;
+  } else if (sortKey === "name") {
     if (groupByField === "releaseYear") {
       const numA = parseInt(labelA, 10) || 0;
       const numB = parseInt(labelB, 10) || 0;
@@ -140,22 +149,15 @@ const compareGroups = (
     } else {
       cmp = labelA.localeCompare(labelB, undefined, { sensitivity: "base", numeric: true });
     }
-    return dir === "asc" ? cmp : -cmp;
-  }
-
-  if (sortKey === "count") {
+  } else if (sortKey === "count") {
     const valA = tracksA.length;
     const valB = tracksB.length;
-    return dir === "asc" ? valA - valB : valB - valA;
-  }
-
-  if (sortKey === "duration") {
+    cmp = valA - valB;
+  } else if (sortKey === "duration") {
     const valA = tracksA.reduce((sum, t) => sum + (t.durationMs || 0), 0);
     const valB = tracksB.reduce((sum, t) => sum + (t.durationMs || 0), 0);
-    return dir === "asc" ? valA - valB : valB - valA;
-  }
-
-  if (sortKey === "releaseDate") {
+    cmp = valA - valB;
+  } else if (sortKey === "releaseDate") {
     const getAvgDate = (tracks: Track[]) => {
       if (tracks.length === 0) return 0;
       let sum = 0;
@@ -174,10 +176,8 @@ const compareGroups = (
     };
     const valA = getAvgDate(tracksA);
     const valB = getAvgDate(tracksB);
-    return dir === "asc" ? valA - valB : valB - valA;
-  }
-
-  if (sortKey === "dateAdded") {
+    cmp = valA - valB;
+  } else if (sortKey === "dateAdded") {
     const getAvgDateAdded = (tracks: Track[]) => {
       if (tracks.length === 0) return 0;
       let sum = 0;
@@ -195,27 +195,33 @@ const compareGroups = (
     };
     const valA = getAvgDateAdded(tracksA);
     const valB = getAvgDateAdded(tracksB);
-    return dir === "asc" ? valA - valB : valB - valA;
+    cmp = valA - valB;
+  } else {
+    const getAvgField = (tracks: Track[], key: keyof Track) => {
+      if (tracks.length === 0) return 0;
+      let sum = 0;
+      let count = 0;
+      for (const t of tracks) {
+        const val = t[key];
+        if (typeof val === "number") {
+          sum += val;
+          count++;
+        }
+      }
+      return count > 0 ? sum / count : 0;
+    };
+
+    const fieldKey = sortKey as keyof Track;
+    const valA = getAvgField(tracksA, fieldKey);
+    const valB = getAvgField(tracksB, fieldKey);
+    cmp = valA - valB;
   }
 
-  const getAvgField = (tracks: Track[], key: keyof Track) => {
-    if (tracks.length === 0) return 0;
-    let sum = 0;
-    let count = 0;
-    for (const t of tracks) {
-      const val = t[key];
-      if (typeof val === "number") {
-        sum += val;
-        count++;
-      }
-    }
-    return count > 0 ? sum / count : 0;
-  };
+  const primaryResult = dir === "asc" ? cmp : -cmp;
+  if (primaryResult !== 0) return primaryResult;
 
-  const fieldKey = sortKey as keyof Track;
-  const valA = getAvgField(tracksA, fieldKey);
-  const valB = getAvgField(tracksB, fieldKey);
-  return dir === "asc" ? valA - valB : valB - valA;
+  // Secondary tie-breaker: compare group labels alphabetically for deterministic ordering
+  return labelA.localeCompare(labelB, undefined, { sensitivity: "base", numeric: true });
 };
 
 interface WorkspaceProps {
@@ -293,16 +299,17 @@ export default function Workspace({
   const [subGroupByOpen, setSubGroupByOpen] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>(preferences.workspaceSortKey as SortKey);
   const [sortDir, setSortDir] = useState<SortDir>(preferences.workspaceSortDir);
-  const [selected, setSelected] = useState<Set<string | number>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const lastClickedIndexRef = useRef<number | null>(null);
   const [sortingProgress, setSortingProgress] = useState<number | null>(null);
   const [groupByOpen, setGroupByOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [playlistFlyoutOpen, setPlaylistFlyoutOpen] = useState(false);
   const [columnsOpen, setColumnsOpen] = useState(false);
-  const [trackOrders, setTrackOrders] = useState<Record<string, string[]>>(preferences.workspaceTrackOrders);
+  const [trackOrders, setTrackOrders] = useState<Record<string, string[]>>({});
   const [isSavingTrackOrder, setIsSavingTrackOrder] = useState(false);
   const [isRemovingDuplicates, setIsRemovingDuplicates] = useState(false);
+  const [isRemovingIdentical, setIsRemovingIdentical] = useState(false);
   // Lazy rendering: number of rows currently rendered
   const [visibleRowCount, setVisibleRowCount] = useState(LAZY_ROW_STEP);
   const lazyTriggerRef = useRef<HTMLTableRowElement>(null);
@@ -443,17 +450,13 @@ export default function Workspace({
         ? getPlaylistTrackCount(activePlaylist)
         : playlistTracks.length;
   const isCompiledVirtualPlaylist = selectedPlaylistId === "all_my" || selectedPlaylistId === "all_followed" || selectedPlaylistId === "all_songs";
-  const playlistCountLabel =
-    typeof playlistTotalTracks === "number" && playlistTotalTracks >= 0 && !isCompiledVirtualPlaylist
-      ? `${playlistTracks.length.toLocaleString()} / ${playlistTotalTracks.toLocaleString()} tracks`
-      : `${playlistTracks.length.toLocaleString()} tracks`;
   const isYours = (selectedPlaylistId === "liked" || activePlaylist?.owner === "yours") && selectedPlaylistId !== "all_my" && selectedPlaylistId !== "all_followed" && selectedPlaylistId !== "all_songs";
   const isEditable = !!activePlaylist && activePlaylist.owner === "yours";
   const canSortPlaylist = !!activePlaylist && activePlaylist.owner === "yours";
   const canReorderTracks = canSortPlaylist;
   const canReorderGroups = canSortPlaylist && (groupBy !== "none" || subGroupBy !== "none");
   const currentTrackOrder = trackOrders[currentPlaylistKey] ?? [];
-  const orderedPlaylistTracks = canSortPlaylist && currentTrackOrder.length > 0
+  const orderedPlaylistTracks = canSortPlaylist && currentTrackOrder.length === playlistTracks.length
     ? applyTrackOrder(playlistTracks, currentTrackOrder)
     : playlistTracks;
 
@@ -472,6 +475,18 @@ export default function Workspace({
 
   const hasDuplicates = duplicateTrackIds.size > 0;
 
+  const identicalRemovalCount = React.useMemo(() => {
+    const seen = new Set<string>();
+    let extras = 0;
+    for (const track of playlistTracks) {
+      const key = getExactSongKey(track);
+      if (seen.has(key)) extras++;
+      else seen.add(key);
+    }
+    return extras;
+  }, [playlistTracks]);
+
+  const hasIdenticalSongs = identicalRemovalCount > 0;
 
   const trackIndices = React.useMemo(() => {
     const map = new Map<Track, number>();
@@ -481,51 +496,114 @@ export default function Workspace({
     return map;
   }, [orderedPlaylistTracks]);
 
-  const overlapTrackIds = React.useMemo(() => {
+  const getCleanTrackKey = (t: Track): string => {
+    const cleanTitle = (t.title || "")
+      .split(" - ")[0]
+      .replace(/[\(\[\{].*?[\)\]\}]/g, "")
+      .trim()
+      .toLowerCase();
+    const firstArtist = (t.artist || "").split(",")[0].trim().toLowerCase();
+    return `${cleanTitle}|${firstArtist}`;
+  };
+
+  const overlapTrackKeys = React.useMemo(() => {
     const counts = new Map<string, number>();
     playlistTracks.forEach(t => {
-      const cleanTitle = (t.title || "").split(" - ")[0].trim().toLowerCase();
-      const key = `${cleanTitle}|${t.artist?.trim().toLowerCase() || ""}`;
+      const key = getCleanTrackKey(t);
       counts.set(key, (counts.get(key) || 0) + 1);
     });
 
-    const overlapIds = new Set<string | number>();
+    const keys = new Set<string>();
     playlistTracks.forEach(t => {
-      const cleanTitle = (t.title || "").split(" - ")[0].trim().toLowerCase();
-      const key = `${cleanTitle}|${t.artist?.trim().toLowerCase() || ""}`;
+      const key = getCleanTrackKey(t);
       if ((counts.get(key) || 0) > 1) {
-        overlapIds.add(t.id);
+        keys.add(getTrackOrderKey(t));
+        keys.add(String(t.id));
       }
     });
-    return overlapIds;
+    return keys;
   }, [playlistTracks]);
 
-  const filtered = React.useMemo(() => {
-    let tracks = orderedPlaylistTracks;
-    if (showOverlap) {
-      tracks = tracks.filter(t => overlapTrackIds.has(t.id));
-    }
-    return tracks.filter((t) => {
-      if (!t) return false;
-      const q = search.toLowerCase();
-      const title = (t.title || "").toLowerCase();
-      const artist = (t.artist || "").toLowerCase();
-      const album = (t.album || "").toLowerCase();
-      const genre = (t.genre || "").toLowerCase();
-      return title.includes(q) || artist.includes(q) || album.includes(q) || genre.includes(q);
-    });
-  }, [orderedPlaylistTracks, search, showOverlap, overlapTrackIds]);
+  const isTrackOverlap = (t: Track): boolean => {
+    return overlapTrackKeys.has(getTrackOrderKey(t)) || overlapTrackKeys.has(String(t.id));
+  };
 
-  const flatSortedTracks = React.useMemo(() => {
-    if (!sortKey) return filtered;
-    return [...filtered].sort((a, b) => {
+  const baseFullSortedTracks = React.useMemo(() => {
+    if (orderedPlaylistTracks.length <= 1) return orderedPlaylistTracks;
+    if (!sortKey) return orderedPlaylistTracks;
+
+    return [...orderedPlaylistTracks].sort((a, b) => {
       const cmpVal = compareTracks(a, b, sortKey, sortDir);
       if (cmpVal !== 0) return cmpVal;
       const idxA = trackIndices.get(a) ?? 0;
       const idxB = trackIndices.get(b) ?? 0;
       return idxA - idxB;
     });
-  }, [filtered, sortKey, sortDir, trackIndices]);
+  }, [orderedPlaylistTracks, sortKey, sortDir, trackIndices]);
+
+  const fullSortedTracks = React.useMemo(() => {
+    const sortTrackGroup = (group: Track[], isOverlapGroup: boolean) => {
+      if (group.length <= 1) return group;
+      return [...group].sort((a, b) => {
+        // If sorting overlap section and no column sort is set, group identical song versions side-by-side
+        if (isOverlapGroup && !sortKey) {
+          const keyA = getCleanTrackKey(a);
+          const keyB = getCleanTrackKey(b);
+          if (keyA !== keyB) {
+            return keyA.localeCompare(keyB);
+          }
+        }
+        // Sub-sort by active table sort key
+        if (sortKey) {
+          const cmpVal = compareTracks(a, b, sortKey, sortDir);
+          if (cmpVal !== 0) return cmpVal;
+        }
+        // Fallback: preserve original track order index
+        const idxA = trackIndices.get(a) ?? 0;
+        const idxB = trackIndices.get(b) ?? 0;
+        return idxA - idxB;
+      });
+    };
+
+    if (!showOverlap) {
+      return baseFullSortedTracks;
+    }
+
+    // Absolute 2-partition split: ALL overlap tracks strictly at top, ALL non-overlap tracks strictly below
+    const overlapTracks: Track[] = [];
+    const nonOverlapTracks: Track[] = [];
+
+    for (const track of orderedPlaylistTracks) {
+      if (isTrackOverlap(track)) {
+        overlapTracks.push(track);
+      } else {
+        nonOverlapTracks.push(track);
+      }
+    }
+
+    const sortedOverlap = sortTrackGroup(overlapTracks, true);
+    const sortedNonOverlap = sortTrackGroup(nonOverlapTracks, false);
+
+    return [...sortedOverlap, ...sortedNonOverlap];
+  }, [orderedPlaylistTracks, baseFullSortedTracks, showOverlap, overlapTrackKeys, sortKey, sortDir, trackIndices]);
+
+  const filtered = React.useMemo(() => {
+    let tracks = fullSortedTracks;
+    if (search.trim() !== "") {
+      const q = search.toLowerCase();
+      tracks = tracks.filter((t) => {
+        if (!t) return false;
+        const title = (t.title || "").toLowerCase();
+        const artist = (t.artist || "").toLowerCase();
+        const album = (t.album || "").toLowerCase();
+        const genre = (t.genre || "").toLowerCase();
+        return title.includes(q) || artist.includes(q) || album.includes(q) || genre.includes(q);
+      });
+    }
+    return tracks;
+  }, [fullSortedTracks, search]);
+
+  const flatSortedTracks = filtered;
 
   interface GroupedData {
     label: string;
@@ -538,7 +616,7 @@ export default function Workspace({
     }[];
   }
 
-  const groupedData: GroupedData[] = React.useMemo(() => {
+  const createGroupedData = React.useCallback((tracksToGroup: Track[]): GroupedData[] => {
     if (groupBy === "none") return [];
 
     const getGroupValue = (t: Track, field: GroupBy): string => {
@@ -551,29 +629,24 @@ export default function Workspace({
       return "";
     };
 
-    // 1. Group by parent group
     const parentMap = new Map<string, Track[]>();
-    for (const t of filtered) {
+    for (const t of tracksToGroup) {
       const val = getGroupValue(t, groupBy);
       if (!parentMap.has(val)) parentMap.set(val, []);
       parentMap.get(val)!.push(t);
     }
 
-    // 2. Sort parent groups
     const parentEntries = Array.from(parentMap.entries());
     parentEntries.sort((a, b) => {
       return compareGroups(a[0], a[1], b[0], b[1], groupBy, groupBySortKey, groupByDir, trackIndices);
     });
 
-    // 3. For each parent group, group by subGroupBy (if active)
     const result: GroupedData[] = [];
     for (const [parentLabel, parentTracks] of parentEntries) {
       const parentKey = `${groupBy}:${parentLabel}`;
-
       let subGroupsList: GroupedData["subGroups"] = [];
 
       if (subGroupBy !== "none" && subGroupBy !== groupBy) {
-        // Group by subGroupBy
         const subMap = new Map<string, Track[]>();
         for (const t of parentTracks) {
           const val = getGroupValue(t, subGroupBy);
@@ -582,7 +655,6 @@ export default function Workspace({
         }
 
         const subEntries = Array.from(subMap.entries());
-        // Sort sub-groups
         subEntries.sort((a, b) => {
           return compareGroups(a[0], a[1], b[0], b[1], subGroupBy, subGroupBySortKey, subGroupByDir, trackIndices);
         });
@@ -605,7 +677,6 @@ export default function Workspace({
           };
         });
       } else {
-        // No sub-grouping
         const sortedParentTracks = [...parentTracks];
         if (sortKey) {
           sortedParentTracks.sort((a, b) => {
@@ -632,7 +703,15 @@ export default function Workspace({
     }
 
     return result;
-  }, [filtered, groupBy, groupByDir, groupBySortKey, subGroupBy, subGroupByDir, subGroupBySortKey, sortKey, sortDir, trackIndices]);
+  }, [groupBy, groupByDir, groupBySortKey, subGroupBy, subGroupByDir, subGroupBySortKey, sortKey, sortDir, trackIndices]);
+
+  const fullGroupedData = React.useMemo(() => {
+    return createGroupedData(baseFullSortedTracks);
+  }, [createGroupedData, baseFullSortedTracks]);
+
+  const groupedData: GroupedData[] = React.useMemo(() => {
+    return createGroupedData(filtered);
+  }, [createGroupedData, filtered]);
 
   const playSequence = React.useMemo(() => {
     if (groupBy === "none") return flatSortedTracks;
@@ -640,16 +719,37 @@ export default function Workspace({
   }, [flatSortedTracks, groupedData, groupBy]);
 
   const sorted = playSequence;
-  const sortedPlaylistTracks = playSequence;
+
+  const sortedPlaylistTracks = React.useMemo(() => {
+    if (groupBy === "none") return baseFullSortedTracks;
+    return fullGroupedData.flatMap(g => g.subGroups.flatMap(sg => sg.tracks));
+  }, [groupBy, baseFullSortedTracks, fullGroupedData]);
 
   const targetTrackOrder = sortedPlaylistTracks.map(getTrackOrderKey);
   const initialTrackOrder = playlistTracks.map(getTrackOrderKey);
   const hasUnsavedTrackOrder = canSortPlaylist && playlistTracks.length > 0 && !sameTrackOrder(targetTrackOrder, initialTrackOrder);
 
+  const isFiltered = showOverlap || search.trim() !== "";
+  const displayedTrackCount = playSequence.length;
+
+  const playlistCountLabel =
+    isFiltered
+      ? `${displayedTrackCount.toLocaleString()} / ${playlistTotalTracks.toLocaleString()} tracks`
+      : typeof playlistTotalTracks === "number" && playlistTotalTracks >= 0 && !isCompiledVirtualPlaylist
+        ? `${playlistTracks.length.toLocaleString()} / ${playlistTotalTracks.toLocaleString()} tracks`
+        : `${playlistTracks.length.toLocaleString()} tracks`;
+
   // Reset visible row count whenever playlist or sort changes
   useEffect(() => {
     setVisibleRowCount(LAZY_ROW_STEP);
   }, [selectedPlaylistId, sortKey, sortDir, groupBy, search, showOverlap]);
+
+  // Reset sort, filters, and custom drag order when selected playlist changes so Spotify's authentic live sequence is shown
+  useEffect(() => {
+    setSortKey(null);
+    setShowOverlap(false);
+    setTrackOrders({});
+  }, [selectedPlaylistId]);
 
   // IntersectionObserver to load more rows when sentinel is visible
   useEffect(() => {
@@ -673,14 +773,14 @@ export default function Workspace({
     return () => observer.disconnect();
   }, [lazyTriggerRef.current, tableScrollRef.current, hasMoreTracks, onLoadMoreTracks]);
 
-  // When searching, sorting, or grouping is active, automatically ensure all remaining playlist pages are fetched
+  // When searching, sorting, grouping, or checking song overlap is active, automatically ensure all remaining playlist pages are fetched
   useEffect(() => {
     if (hasMoreTracks && onEnsureAllTracksLoaded) {
-      if (search.trim() !== "" || sortKey !== null || groupBy !== "none" || subGroupBy !== "none") {
+      if (showOverlap || search.trim() !== "" || sortKey !== null || groupBy !== "none" || subGroupBy !== "none") {
         onEnsureAllTracksLoaded();
       }
     }
-  }, [search, sortKey, groupBy, subGroupBy, hasMoreTracks, onEnsureAllTracksLoaded]);
+  }, [showOverlap, search, sortKey, groupBy, subGroupBy, hasMoreTracks, onEnsureAllTracksLoaded]);
 
   // Save workspace preferences when they change
   useEffect(() => {
@@ -698,10 +798,6 @@ export default function Workspace({
   useEffect(() => {
     PreferenceUpdaters.setWorkspaceColumns(columnOrder, Array.from(visibleCols));
   }, [columnOrder, visibleCols]);
-
-  useEffect(() => {
-    savePreferences({ workspaceTrackOrders: trackOrders });
-  }, [trackOrders]);
 
   useEffect(() => {
     if (!columnsOpen) return;
@@ -795,6 +891,14 @@ export default function Workspace({
   };
 
   const handleSavePlaylistOrder = async () => {
+    if (hasMoreTracks) {
+      toast.info("Please wait while all playlist tracks finish loading before saving sequence...");
+      if (onEnsureAllTracksLoaded) {
+        onEnsureAllTracksLoaded();
+      }
+      return;
+    }
+
     if (!canSortPlaylist || !hasUnsavedTrackOrder || targetTrackOrder.length === 0) return;
 
     setIsSavingTrackOrder(true);
@@ -836,43 +940,43 @@ export default function Workspace({
     }
   };
 
-  const toggleRow = (id: string | number) => {
+  const toggleRow = (rowKey: string) => {
     setSelected(prev => {
       const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
+      next.has(rowKey) ? next.delete(rowKey) : next.add(rowKey);
       return next;
     });
   };
 
-  const handleRowClick = (e: React.MouseEvent, id: string | number) => {
+  const handleRowClick = (e: React.MouseEvent, rowKey: string) => {
     // compute index in the currently visible sorted list
-    const idx = playSequence.findIndex(t => String(t.id) === String(id));
+    const idx = playSequence.findIndex(t => getTrackOrderKey(t) === rowKey);
 
     if (e.shiftKey && lastClickedIndexRef.current !== null && idx !== -1) {
       const anchorTrack = playSequence[lastClickedIndexRef.current];
-      const anchorSelected = anchorTrack ? selected.has(anchorTrack.id) : false;
+      const anchorSelected = anchorTrack ? selected.has(getTrackOrderKey(anchorTrack)) : false;
 
       const start = Math.min(lastClickedIndexRef.current, idx);
       const end = Math.max(lastClickedIndexRef.current, idx);
-      const idsInRange = playSequence.slice(start, end + 1).map(t => t.id);
+      const keysInRange = playSequence.slice(start, end + 1).map(getTrackOrderKey);
 
       setSelected(prev => {
         const next = new Set(prev);
-        idsInRange.forEach(trackId => {
+        keysInRange.forEach(trackKey => {
           if (anchorSelected) {
-            next.add(trackId);
+            next.add(trackKey);
           } else {
-            next.delete(trackId);
+            next.delete(trackKey);
           }
         });
         return next;
       });
     } else if (e.ctrlKey || e.metaKey) {
       // ctrl/cmd click -> toggle single
-      toggleRow(id);
+      toggleRow(rowKey);
     } else {
       // simple click -> toggle single (preserve existing behavior)
-      toggleRow(id);
+      toggleRow(rowKey);
     }
 
     lastClickedIndexRef.current = idx !== -1 ? idx : lastClickedIndexRef.current;
@@ -880,8 +984,10 @@ export default function Workspace({
 
   const toggleAll = () => {
     if (selected.size === playSequence.length) setSelected(new Set());
-    else setSelected(new Set(playSequence.map(t => t.id)));
+    else setSelected(new Set(playSequence.map(getTrackOrderKey)));
   };
+
+  const getSelectedTracks = () => playlistTracks.filter(t => selected.has(getTrackOrderKey(t)));
 
   const toggleGroup = (label: string) => {
     setCollapsedGroups(prev => {
@@ -894,7 +1000,8 @@ export default function Workspace({
 
 
   const handleAddToPlaylist = async (destPlaylistId: string | number) => {
-    const selectedIds = Array.from(selected);
+    const selectedTracks = getSelectedTracks();
+    const selectedIds = selectedTracks.map(t => t.id);
     const uris = selectedIds.map(id => `spotify:track:${id}`);
     try {
       await addTracksToPlaylist(destPlaylistId, uris);
@@ -922,23 +1029,55 @@ export default function Workspace({
   };
 
   const handleCreatePlaylist = () => {
-    const selectedIds = Array.from(selected);
-    setCreateModalTrackUris(selectedIds.map(id => `spotify:track:${id}`));
+    const selectedTracks = getSelectedTracks();
+    setCreateModalTrackUris(selectedTracks.map(t => `spotify:track:${t.id}`));
     setPlaylistFlyoutOpen(false);
     setIsCreateModalOpen(true);
   };
 
   const handleDelete = async () => {
-    const selectedIds = Array.from(selected);
-    const uris = selectedIds.map(id => `spotify:track:${id}`);
+    const selectedEntries = playlistTracks
+      .map((track, index) => ({ track, index }))
+      .filter(({ track }) => selected.has(getTrackOrderKey(track)));
+    if (selectedEntries.length === 0) return;
+    const selectedIds = selectedEntries.map(({ track }) => track.id);
     try {
-      await removeTracksFromPlaylist(selectedPlaylistId, uris);
-      setPlaylistTracks(prev => prev.filter(t => !selected.has(t.id)));
+      if (selectedPlaylistId === "liked") {
+        const uris = [...new Set(selectedIds.map(id => `spotify:track:${id}`))];
+        await removeTracksFromPlaylist(selectedPlaylistId, uris);
+      } else {
+        const toRemove = selectedEntries
+          .map(({ track, index }) => ({ uri: `spotify:track:${track.id}`, position: index }))
+          .sort((a, b) => b.position - a.position);
+
+        let currentSnapshotId = await getPlaylistSnapshotId(selectedPlaylistId);
+        const batchSize = 100;
+        for (let i = 0; i < toRemove.length; i += batchSize) {
+          const batch = toRemove.slice(i, i + batchSize);
+          const uriToPositionsMap = new Map<string, number[]>();
+          for (const item of batch) {
+            const positions = uriToPositionsMap.get(item.uri) ?? [];
+            positions.push(item.position);
+            uriToPositionsMap.set(item.uri, positions);
+          }
+          const tracksPayload = Array.from(uriToPositionsMap.entries()).map(([uri, positions]) => ({
+            uri,
+            positions,
+          }));
+          const newSnapshotId = await removePlaylistTracksByPosition(
+            selectedPlaylistId,
+            tracksPayload,
+            currentSnapshotId
+          );
+          if (newSnapshotId) currentSnapshotId = newSnapshotId;
+        }
+      }
+      setPlaylistTracks(prev => prev.filter(t => !selected.has(getTrackOrderKey(t))));
       setTrackOrders(prev => {
         const nextOrder = prev[currentPlaylistKey] ?? [];
         return {
           ...prev,
-          [currentPlaylistKey]: nextOrder.filter(trackId => !selected.has(trackId)),
+          [currentPlaylistKey]: nextOrder.filter(trackId => !selected.has(String(trackId))),
         };
       });
       if (selectedPlaylistId === "liked") {
@@ -1069,6 +1208,124 @@ export default function Workspace({
       toast.error("Failed to remove duplicate tracks. Make sure you own the playlist.");
     } finally {
       setIsRemovingDuplicates(false);
+    }
+  };
+
+  const handleRemoveIdenticalSongs = async () => {
+    if (!hasIdenticalSongs || isRemovingIdentical || !isYours) return;
+
+    if (hasMoreTracks || loadingTracks) {
+      toast.info("Please wait until every track has loaded before removing identical songs.");
+      if (onEnsureAllTracksLoaded) onEnsureAllTracksLoaded();
+      return;
+    }
+
+    if (hasUnsavedTrackOrder) {
+      toast.info("Save the playlist order before removing identical songs.");
+      return;
+    }
+
+    if (!confirm(`Remove ${identicalRemovalCount} song${identicalRemovalCount === 1 ? "" : "s"} that share an exact title and artist credit? The first occurrence of each song will be kept.`)) {
+      return;
+    }
+
+    setIsRemovingIdentical(true);
+    try {
+      const seenKeys = new Set<string>();
+      const keptUris = new Set<string>();
+      const toRemove: { uri: string; position: number; orderKey: string }[] = [];
+
+      playlistTracks.forEach((track, index) => {
+        const key = getExactSongKey(track);
+        const uri = `spotify:track:${track.id}`;
+        if (seenKeys.has(key)) {
+          toRemove.push({ uri, position: index, orderKey: getTrackOrderKey(track) });
+        } else {
+          seenKeys.add(key);
+          keptUris.add(uri);
+        }
+      });
+
+      if (toRemove.length === 0) {
+        toast.info("No identical songs found to remove.");
+        return;
+      }
+
+      if (selectedPlaylistId === "liked") {
+        const uris = [...new Set(toRemove.map(item => item.uri))].filter(uri => !keptUris.has(uri));
+        const batchSize = 50;
+        for (let i = 0; i < uris.length; i += batchSize) {
+          await removeTracksFromPlaylist(selectedPlaylistId, uris.slice(i, i + batchSize));
+        }
+      } else {
+        const sorted = [...toRemove].sort((a, b) => b.position - a.position);
+        let currentSnapshotId = await getPlaylistSnapshotId(selectedPlaylistId);
+        const batchSize = 100;
+
+        for (let i = 0; i < sorted.length; i += batchSize) {
+          const batch = sorted.slice(i, i + batchSize);
+          const uriToPositionsMap = new Map<string, number[]>();
+          for (const item of batch) {
+            const positions = uriToPositionsMap.get(item.uri) ?? [];
+            positions.push(item.position);
+            uriToPositionsMap.set(item.uri, positions);
+          }
+
+          const tracksPayload = Array.from(uriToPositionsMap.entries()).map(([uri, positions]) => ({
+            uri,
+            positions,
+          }));
+
+          const newSnapshotId = await removePlaylistTracksByPosition(
+            selectedPlaylistId,
+            tracksPayload,
+            currentSnapshotId
+          );
+
+          if (newSnapshotId) currentSnapshotId = newSnapshotId;
+        }
+      }
+
+      const localSeen = new Set<string>();
+      const keptTracks = playlistTracks.filter(track => {
+        const key = getExactSongKey(track);
+        if (localSeen.has(key)) return false;
+        localSeen.add(key);
+        return true;
+      });
+      const removedOrderKeys = new Set(toRemove.map(item => item.orderKey));
+
+      setPlaylistTracks(keptTracks);
+      setTrackOrders(prev => {
+        const nextOrder = prev[currentPlaylistKey] ?? [];
+        return {
+          ...prev,
+          [currentPlaylistKey]: nextOrder.filter(key => keptTracks.some(track => getTrackOrderKey(track) === key)),
+        };
+      });
+      setSelected(prev => {
+        const next = new Set(prev);
+        removedOrderKeys.forEach(key => next.delete(key));
+        return next;
+      });
+      setPlaylists(prevPlaylists =>
+        prevPlaylists.map(pl => {
+          if (String(pl.id) === String(selectedPlaylistId)) {
+            return { ...pl, tracks: keptTracks.length };
+          }
+          return pl;
+        })
+      );
+      if (selectedPlaylistId === "liked") {
+        setLikedSongsCount(keptTracks.length);
+      }
+
+      toast.success(`Removed ${toRemove.length} identical song${toRemove.length === 1 ? "" : "s"}.`);
+    } catch (err) {
+      console.error(err);
+      toast.error("Failed to remove identical songs. You can only edit playlists you own.");
+    } finally {
+      setIsRemovingIdentical(false);
     }
   };
 
@@ -1378,6 +1635,35 @@ export default function Workspace({
                 </button>
               )}
 
+              {isYours && (
+                <>
+                  <div className="w-px h-3.5 bg-[#3e3e3e]/80 mx-1 hidden sm:block" />
+                  <button
+                    type="button"
+                    onClick={handleRemoveIdenticalSongs}
+                    disabled={!hasIdenticalSongs || isRemovingIdentical || hasUnsavedTrackOrder || !!hasMoreTracks || loadingTracks}
+                    title={
+                      hasUnsavedTrackOrder
+                        ? "Save the playlist order before removing identical songs"
+                        : hasMoreTracks || loadingTracks
+                          ? "Wait until every track has loaded"
+                          : !hasIdenticalSongs
+                            ? "No songs share an exact title and artist credit"
+                            : "Remove songs with the exact same title and artists, keeping the first occurrence of each"
+                    }
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap ${isRemovingIdentical
+                        ? "bg-[#e91429] text-white cursor-wait"
+                        : hasIdenticalSongs && !hasUnsavedTrackOrder && !hasMoreTracks && !loadingTracks
+                          ? "hover:bg-[#e91429]/10 text-[#e91429] hover:text-red-400 cursor-pointer font-bold"
+                          : "text-[#535353] cursor-not-allowed"
+                      }`}
+                  >
+                    <Trash2 size={12} className={isRemovingIdentical ? "animate-pulse" : ""} />
+                    <span>{isRemovingIdentical ? "Removing..." : "Remove Identical"}</span>
+                  </button>
+                </>
+              )}
+
               {selected.size > 0 && (
                 <>
                   {(isYours || isEditable) && <div className="w-px h-3.5 bg-[#3e3e3e]/80 mx-1 hidden sm:block" />}
@@ -1400,7 +1686,7 @@ export default function Workspace({
                     </>
                   )}
 
-                  {isYours && (
+                  {/* {isYours && (
                     <>
                       <div className="w-px h-3.5 bg-[#3e3e3e]/80 mx-1 hidden sm:block" />
                       <button
@@ -1425,7 +1711,7 @@ export default function Workspace({
                         <span>Remove Duplicates</span>
                       </button>
                     </>
-                  )}
+                  )} */}
 
                   <div className="w-px h-3.5 bg-[#3e3e3e]/80 mx-1 hidden sm:block" />
                   <div className="relative" data-playlist-flyout>
@@ -1954,8 +2240,8 @@ export default function Workspace({
                 </tr>
               ) : (() => {
                 const renderTrackRow = (track: Track, globalIdx: number, isNested?: boolean) => {
-                  const isSelected = selected.has(track.id);
                   const trackKey = getTrackOrderKey(track);
+                  const isSelected = selected.has(trackKey);
                   const trackImage = track.cover;
                   const isPlayingTrack = currentPlaybackTrackId === String(track.id);
 
@@ -1972,11 +2258,11 @@ export default function Workspace({
                       onDragOver={(e) => e.preventDefault()}
                       className={`group border-b border-[#282828]/40 hover:bg-[#282828]/60 transition-colors cursor-pointer select-none ${isPlayingTrack ? "bg-[#1DB954]/10 hover:bg-[#1DB954]/15" : isSelected ? "bg-[#1DB954]/10 hover:bg-[#1DB954]/15" : globalIdx % 2 === 0 ? "" : "bg-[#181818]/40"
                         }`}
-                      onClick={(e) => handleRowClick(e, track.id)}
+                      onClick={(e) => handleRowClick(e, trackKey)}
                     >
                       <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
                         <button
-                          onClick={(e) => { e.stopPropagation(); handleRowClick(e, track.id); }}
+                          onClick={(e) => { e.stopPropagation(); handleRowClick(e, trackKey); }}
                           className={`w-4 h-4 rounded border flex items-center justify-center transition-colors cursor-pointer ${isSelected ? "bg-[#1DB954] border-[#1DB954]" : "border-[#535353] hover:border-white"
                             }`}
                         >
@@ -1996,7 +2282,7 @@ export default function Workspace({
                           className="text-white fill-white hidden group-hover:block cursor-pointer mx-auto"
                           onClick={(e) => {
                             e.stopPropagation();
-                            playTrackSequence(playSequence, playSequence.findIndex(sortedTrack => String(sortedTrack.id) === String(track.id))).catch(() =>
+                            playTrackSequence(playSequence, playSequence.findIndex(sortedTrack => getTrackOrderKey(sortedTrack) === trackKey)).catch(() =>
                               toast.error("Could not play track. Is Spotify open on an active device?")
                             );
                           }}
@@ -2024,9 +2310,14 @@ export default function Workspace({
                                     <div className="min-w-0 flex flex-col">
                                       <div
                                         onClick={(e) => { e.stopPropagation(); onNavigateToTrack(track.id); }}
-                                        className="cursor-pointer hover:underline hover:text-[#1DB954] transition-colors"
+                                        className="cursor-pointer hover:underline hover:text-[#1DB954] transition-colors flex items-center gap-1.5"
                                       >
-                                        <TextCarousel text={track.title} className="text-white text-[13px] font-semibold max-w-[300px]" />
+                                        <TextCarousel text={track.title} className="text-white text-[13px] font-semibold max-w-[280px]" />
+                                        {showOverlap && isTrackOverlap(track) && (
+                                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#1DB954]/15 text-[#1DB954] border border-[#1DB954]/30 shrink-0 select-none">
+                                            Overlap
+                                          </span>
+                                        )}
                                       </div>
                                       <div
                                         onClick={(e) => {

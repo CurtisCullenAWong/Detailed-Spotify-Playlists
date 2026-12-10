@@ -464,21 +464,9 @@ export async function getUserPlaylists(currentUserId: string): Promise<Playlist[
 export async function getPlaylistTracks(
   playlistId: string | number,
   onProgress?: PlaylistProgressCallback,
-  signal?: AbortSignal,
-  onStream?: (tracks: Track[]) => void
+  signal?: AbortSignal
 ): Promise<Track[]> {
-  const accumulated: Track[] = [];
-  const items = await getRawPlaylistTracks(playlistId, onProgress, signal, onStream ? async (chunk) => {
-    try {
-      const enriched = await enrichTracks(chunk, signal);
-      accumulated.push(...enriched);
-      onStream([...accumulated]);
-    } catch (e) {
-      console.warn("enriching chunk failed", e);
-    }
-  } : undefined);
-  
-  if (onStream) return accumulated;
+  const items = await getRawPlaylistTracks(playlistId, onProgress, signal);
   return await enrichTracks(items, signal);
 }
 
@@ -530,7 +518,6 @@ export async function getRawPlaylistTracks(
 
   if (playlistId === "liked") {
     let totalAdded = 0;
-    const seen = new Set<string>();
     const items = await fetchAllPages<any>(
       "/me/tracks?limit=50",
       (i) => ({ ...i.track, added_at: i.added_at }),
@@ -538,25 +525,17 @@ export async function getRawPlaylistTracks(
       onProgress,
       signal,
       onChunk ? async (chunk) => {
-        const uniqueItems = [];
+        const chunkItems = [];
         for (const item of chunk) {
-          if (item?.id && !seen.has(item.id)) {
-            seen.add(item.id);
-            uniqueItems.push({ ...item, rowKey: `${String(playlistId)}:${totalAdded++}` });
+          if (item?.id) {
+            chunkItems.push({ ...item, rowKey: `${String(playlistId)}:${totalAdded++}` });
           }
         }
-        if (uniqueItems.length > 0) await onChunk(uniqueItems);
+        if (chunkItems.length > 0) await onChunk(chunkItems);
       } : undefined
     );
-    const retSeen = new Set<string>();
-    const uniqueItems: any[] = [];
-    for (const item of items) {
-      if (item?.id && !retSeen.has(item.id)) {
-        retSeen.add(item.id);
-        uniqueItems.push(item);
-      }
-    }
-    return uniqueItems.map((item, index) => ({ ...item, rowKey: `${String(playlistId)}:${index}` }));
+    const validItems = items.filter((item) => item?.id);
+    return validItems.map((item, index) => ({ ...item, rowKey: `${String(playlistId)}:${index}` }));
   } else {
     let totalAdded = 0;
     const items = await fetchAllPages<any>(
@@ -588,11 +567,9 @@ export async function getRawPlaylistTracks(
 export async function getMultiPlaylistTracks(
   playlistIds: (string | number)[],
   onProgress?: PlaylistProgressCallback,
-  signal?: AbortSignal,
-  onStream?: (tracks: Track[]) => void
+  signal?: AbortSignal
 ): Promise<Track[]> {
   const allRaw: any[] = [];
-  const allEnriched: Track[] = [];
   const seen = new Set<string>();
   const playlistCount = Math.max(playlistIds.length, 1);
 
@@ -604,31 +581,12 @@ export async function getMultiPlaylistTracks(
           const overall = Math.min(100, Math.round(((i + playlistPercent / 100) / playlistCount) * 100));
           onProgress(overall);
         }
-      }, signal, onStream ? async (chunk) => {
-        const uniqueChunk = [];
-        for (const item of chunk) {
-          if (item?.id && !seen.has(item.id)) {
-            seen.add(item.id);
-            uniqueChunk.push(item);
-          }
-        }
-        if (uniqueChunk.length > 0) {
-          try {
-            const enriched = await enrichTracks(uniqueChunk, signal);
-            allEnriched.push(...enriched);
-            onStream([...allEnriched]);
-          } catch (e) {
-            console.warn("enriching chunk failed", e);
-          }
-        }
-      } : undefined);
-      
-      if (!onStream) {
-        for (const item of items) {
-          if (item?.id && !seen.has(item.id)) {
-            seen.add(item.id);
-            allRaw.push(item);
-          }
+      }, signal);
+
+      for (const item of items) {
+        if (item?.id && !seen.has(item.id)) {
+          seen.add(item.id);
+          allRaw.push(item);
         }
       }
     } catch (err: any) {
@@ -657,7 +615,6 @@ export async function getMultiPlaylistTracks(
   }
 
   if (onProgress) onProgress(100);
-  if (onStream) return allEnriched;
   return await enrichTracks(allRaw, signal);
 }
 
